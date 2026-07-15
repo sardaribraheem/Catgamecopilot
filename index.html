@@ -1,0 +1,817 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pixel Rain Cat</title>
+  <style>
+    :root {
+      --bg: #101323;
+      --panel: #171c33;
+      --text: #f5f5ff;
+      --accent: #ffd24f;
+    }
+
+    html,
+    body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 20%, #1d2548 0%, #0f1220 70%);
+      color: var(--text);
+      font-family: "Courier New", monospace;
+    }
+
+    body {
+      display: grid;
+      place-items: center;
+    }
+
+    .wrap {
+      width: min(100vw, calc(100vh * 16 / 9));
+      aspect-ratio: 16 / 9;
+      display: grid;
+      place-items: center;
+    }
+
+    canvas {
+      width: 100%;
+      height: 100%;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      border: 3px solid #2b3358;
+      box-shadow: 0 0 0 4px #080a13, 0 18px 40px rgba(0, 0, 0, 0.5);
+      background: #10162c;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="game" width="960" height="540" aria-label="Pixel Rain Cat game"></canvas>
+  </div>
+
+  <script>
+    "use strict";
+
+    class SoundManager {
+      constructor() {
+        this.ctx = null;
+      }
+
+      ensure() {
+        if (!this.ctx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return null;
+          this.ctx = new AC();
+        }
+        if (this.ctx.state === "suspended") {
+          this.ctx.resume().catch(() => {});
+        }
+        return this.ctx;
+      }
+
+      tone({ freq = 440, type = "square", duration = 0.12, volume = 0.08, slideTo = null }) {
+        const ctx = this.ensure();
+        if (!ctx) return;
+        const now = ctx.currentTime;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, now);
+        if (slideTo) {
+          osc.frequency.exponentialRampToValueAtTime(Math.max(40, slideTo), now + duration);
+        }
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(volume, now + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + duration + 0.03);
+      }
+
+      coin() {
+        this.tone({ freq: 900, slideTo: 1250, duration: 0.09, volume: 0.08, type: "triangle" });
+        setTimeout(() => {
+          this.tone({ freq: 1250, slideTo: 1500, duration: 0.07, volume: 0.05, type: "square" });
+        }, 30);
+      }
+
+      damage() {
+        this.tone({ freq: 210, slideTo: 110, duration: 0.2, volume: 0.1, type: "sawtooth" });
+      }
+
+      gameOver() {
+        this.tone({ freq: 320, slideTo: 120, duration: 0.45, volume: 0.12, type: "triangle" });
+      }
+
+      restart() {
+        this.tone({ freq: 360, slideTo: 620, duration: 0.16, volume: 0.08, type: "square" });
+      }
+    }
+
+    class Cloud {
+      constructor(game) {
+        this.game = game;
+        this.reset(true);
+      }
+
+      reset(initial = false) {
+        const g = this.game;
+        this.w = 70 + Math.random() * 120;
+        this.h = 18 + Math.random() * 26;
+        this.x = initial ? Math.random() * g.width : g.width + this.w + Math.random() * 120;
+        this.y = 30 + Math.random() * 120;
+        this.speed = 6 + Math.random() * 14;
+        this.alpha = 0.18 + Math.random() * 0.22;
+      }
+
+      update(dt) {
+        this.x -= this.speed * dt;
+        if (this.x + this.w < -20) this.reset(false);
+      }
+
+      draw(ctx) {
+        ctx.fillStyle = `rgba(160,170,200,${this.alpha})`;
+        const x = Math.floor(this.x);
+        const y = Math.floor(this.y);
+        ctx.fillRect(x, y, this.w, this.h);
+        ctx.fillRect(x + 12, y - 8, this.w * 0.7, this.h);
+        ctx.fillRect(x + this.w * 0.3, y + 6, this.w * 0.65, this.h * 0.8);
+      }
+    }
+
+    class Particle {
+      constructor(x, y, vx, vy, life, color, size = 2, gravity = 500, fade = true) {
+        this.x = x;
+        this.y = y;
+        this.vx = vx;
+        this.vy = vy;
+        this.life = life;
+        this.maxLife = life;
+        this.color = color;
+        this.size = size;
+        this.gravity = gravity;
+        this.fade = fade;
+      }
+
+      update(dt) {
+        this.life -= dt;
+        this.vy += this.gravity * dt;
+        this.x += this.vx * dt;
+        this.y += this.vy * dt;
+        return this.life > 0;
+      }
+
+      draw(ctx) {
+        if (this.life <= 0) return;
+        if (this.fade) {
+          ctx.globalAlpha = Math.max(0, this.life / this.maxLife);
+        }
+        ctx.fillStyle = this.color;
+        ctx.fillRect(Math.floor(this.x), Math.floor(this.y), this.size, this.size);
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    class FloatingText {
+      constructor(x, y, text, color = "#fff") {
+        this.x = x;
+        this.y = y;
+        this.text = text;
+        this.color = color;
+        this.life = 0.65;
+        this.max = 0.65;
+      }
+
+      update(dt) {
+        this.life -= dt;
+        this.y -= 30 * dt;
+        return this.life > 0;
+      }
+
+      draw(ctx) {
+        ctx.globalAlpha = Math.max(0, this.life / this.max);
+        ctx.fillStyle = this.color;
+        ctx.font = "bold 18px 'Courier New', monospace";
+        ctx.textAlign = "center";
+        ctx.fillText(this.text, Math.floor(this.x), Math.floor(this.y));
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    class RainDrop {
+      constructor(game, isAcid = false) {
+        this.game = game;
+        this.isAcid = isAcid;
+        this.dead = false;
+        this.reset();
+      }
+
+      reset() {
+        const g = this.game;
+        this.x = Math.random() * g.width;
+        this.y = -20 - Math.random() * g.height;
+        this.vx = g.wind * (this.isAcid ? 1.35 : 1);
+        const base = this.isAcid ? 230 : 300;
+        const spread = this.isAcid ? 140 : 180;
+        this.vy = base + Math.random() * spread + g.difficultyFactor * (this.isAcid ? 35 : 28);
+        this.length = this.isAcid ? 10 : 7;
+        this.width = this.isAcid ? 4 : 2;
+      }
+
+      update(dt) {
+        this.vx += (this.game.wind - this.vx * 0.2) * dt * 1.5;
+        this.x += this.vx * dt;
+        this.y += this.vy * dt;
+
+        if (!this.isAcid) {
+          if (this.y >= this.game.groundY) {
+            this.dead = true;
+            this.game.spawnRainSplash(this.x, this.game.groundY);
+          }
+        }
+      }
+
+      draw(ctx) {
+        if (this.isAcid) {
+          ctx.fillStyle = "#7bf95f";
+          ctx.fillRect(Math.floor(this.x - 1), Math.floor(this.y), this.width, this.length);
+          ctx.fillStyle = "rgba(164,255,126,0.25)";
+          ctx.fillRect(Math.floor(this.x - 4), Math.floor(this.y + 2), 8, 10);
+        } else {
+          ctx.fillStyle = "#75a6ff";
+          ctx.fillRect(Math.floor(this.x), Math.floor(this.y), this.width, this.length);
+        }
+      }
+
+      getBounds() {
+        return {
+          x: this.x - this.width * 0.5,
+          y: this.y,
+          w: this.width + 2,
+          h: this.length,
+        };
+      }
+    }
+
+    class Coin {
+      constructor(game) {
+        this.game = game;
+        this.dead = false;
+        this.reset();
+      }
+
+      reset() {
+        const g = this.game;
+        this.x = 30 + Math.random() * (g.width - 60);
+        this.y = -20;
+        this.vy = 120 + Math.random() * 55 + g.difficultyFactor * 10;
+        this.spin = Math.random() * Math.PI * 2;
+        this.radius = 9;
+      }
+
+      update(dt) {
+        this.y += this.vy * dt;
+        this.spin += dt * 8;
+        if (this.y >= this.game.groundY - 3) {
+          this.dead = true;
+          this.game.spawnCoinMiss(this.x, this.game.groundY - 2);
+        }
+      }
+
+      draw(ctx) {
+        const wobble = Math.abs(Math.sin(this.spin));
+        const w = Math.max(3, Math.floor(this.radius * wobble));
+        const x = Math.floor(this.x - w / 2);
+        const y = Math.floor(this.y - this.radius / 2);
+        ctx.fillStyle = "#fff2a8";
+        ctx.fillRect(x, y - 1, w, this.radius + 2);
+        ctx.fillStyle = "#ffd24f";
+        ctx.fillRect(x, y, w, this.radius);
+        ctx.fillStyle = "#ffb620";
+        ctx.fillRect(x, y + 2, w, Math.max(1, this.radius - 4));
+
+        if (Math.sin(this.spin * 2.3) > 0.7) {
+          ctx.fillStyle = "rgba(255,255,220,0.9)";
+          ctx.fillRect(Math.floor(this.x + 8), Math.floor(this.y - 7), 2, 2);
+          ctx.fillRect(Math.floor(this.x + 10), Math.floor(this.y - 5), 1, 1);
+        }
+      }
+
+      getBounds() {
+        return { x: this.x - 8, y: this.y - 8, w: 16, h: 16 };
+      }
+    }
+
+    class Player {
+      constructor(game) {
+        this.game = game;
+        this.w = 48;
+        this.h = 34;
+        this.x = game.width * 0.5 - this.w * 0.5;
+        this.y = game.groundY - this.h;
+        this.speed = 235;
+        this.moveDir = 0;
+        this.walkCycle = 0;
+        this.idleTime = 0;
+        this.tailTimer = 0;
+        this.blinkTimer = 1 + Math.random() * 2;
+        this.blinking = 0;
+        this.flashTimer = 0;
+      }
+
+      update(dt) {
+        this.moveDir = (this.game.keys.right ? 1 : 0) - (this.game.keys.left ? 1 : 0);
+        this.x += this.moveDir * this.speed * dt;
+        this.x = Math.max(5, Math.min(this.game.width - this.w - 5, this.x));
+
+        this.walkCycle += Math.abs(this.moveDir) * dt * 11;
+        this.idleTime += dt;
+        this.tailTimer += dt * (this.moveDir !== 0 ? 12 : 6);
+
+        this.blinkTimer -= dt;
+        if (this.blinkTimer <= 0 && this.blinking <= 0) {
+          this.blinking = 0.12;
+          this.blinkTimer = 1.2 + Math.random() * 2.8;
+        }
+        if (this.blinking > 0) this.blinking -= dt;
+
+        if (this.flashTimer > 0) this.flashTimer -= dt;
+
+        if (this.moveDir !== 0 && Math.random() < dt * 12) {
+          this.game.spawnDust(this.x + this.w / 2 + (Math.random() * 12 - 6), this.game.groundY - 1);
+        }
+      }
+
+      hurtFlash() {
+        this.flashTimer = 0.15;
+      }
+
+      getBounds() {
+        return {
+          x: this.x + 10,
+          y: this.y + 8,
+          w: this.w - 20,
+          h: this.h - 4,
+        };
+      }
+
+      draw(ctx) {
+        const bob = this.moveDir === 0 ? Math.sin(this.idleTime * 2) * 1.5 : 0;
+        const y = Math.floor(this.y + bob);
+        const x = Math.floor(this.x);
+        const step = Math.sin(this.walkCycle);
+        const tailSwing = Math.sin(this.tailTimer) * 4;
+        const flash = this.flashTimer > 0;
+
+        const fur = flash ? "#ff5f66" : "#f69a2b";
+        const furDark = flash ? "#db3842" : "#d97711";
+        const white = flash ? "#ffd5d6" : "#fff2e6";
+
+        ctx.fillStyle = furDark;
+        ctx.fillRect(x - 10 + Math.floor(tailSwing), y + 12, 10, 6);
+        ctx.fillRect(x - 14 + Math.floor(tailSwing), y + 10, 4, 4);
+
+        ctx.fillStyle = fur;
+        ctx.fillRect(x + 8, y + 8, 32, 18);
+
+        ctx.fillStyle = furDark;
+        ctx.fillRect(x + 8, y + 24, 12, 8);
+        ctx.fillRect(x + 28, y + 24, 12, 8);
+
+        const pawOffset = this.moveDir !== 0 ? Math.floor(step * 2) : 0;
+        ctx.fillRect(x + 10, y + 30 + pawOffset, 8, 3);
+        ctx.fillRect(x + 30, y + 30 - pawOffset, 8, 3);
+
+        ctx.fillStyle = fur;
+        ctx.fillRect(x + 12, y + 0, 24, 16);
+
+        ctx.fillStyle = furDark;
+        ctx.fillRect(x + 10, y - 4, 8, 6);
+        ctx.fillRect(x + 30, y - 4, 8, 6);
+
+        ctx.fillStyle = white;
+        ctx.fillRect(x + 18, y + 12, 12, 12);
+        ctx.fillRect(x + 17, y + 17, 14, 7);
+
+        const eyesClosed = this.blinking > 0;
+        ctx.fillStyle = "#2a2238";
+        if (eyesClosed) {
+          ctx.fillRect(x + 17, y + 6, 4, 1);
+          ctx.fillRect(x + 27, y + 6, 4, 1);
+        } else {
+          ctx.fillRect(x + 17, y + 5, 4, 3);
+          ctx.fillRect(x + 27, y + 5, 4, 3);
+          ctx.fillStyle = "#fff";
+          ctx.fillRect(x + 18, y + 5, 1, 1);
+          ctx.fillRect(x + 28, y + 5, 1, 1);
+        }
+
+        ctx.fillStyle = "#e85d75";
+        ctx.fillRect(x + 22, y + 9, 4, 3);
+
+        ctx.fillStyle = "#c4465f";
+        ctx.fillRect(x + 20, y + 11, 2, 1);
+        ctx.fillRect(x + 26, y + 11, 2, 1);
+      }
+    }
+
+    class HUD {
+      constructor(game) {
+        this.game = game;
+      }
+
+      draw(ctx) {
+        const g = this.game;
+        ctx.save();
+        ctx.fillStyle = "rgba(8,10,20,0.55)";
+        ctx.fillRect(8, 8, g.width - 16, 34);
+
+        ctx.font = "bold 20px 'Courier New', monospace";
+        ctx.fillStyle = "#f7f7ff";
+        ctx.textBaseline = "middle";
+
+        const hearts = "❤️".repeat(Math.max(0, g.lives));
+        ctx.textAlign = "left";
+        ctx.fillText(hearts, 18, 25);
+
+        ctx.textAlign = "center";
+        ctx.fillStyle = "#cde2ff";
+        ctx.fillText(`TIME ${g.elapsed.toFixed(1)}s`, g.width / 2, 25);
+
+        ctx.textAlign = "right";
+        ctx.fillStyle = "#ffe28a";
+        ctx.fillText(`COINS ${g.coins}`, g.width - 20, 25);
+        ctx.restore();
+      }
+    }
+
+    class Game {
+      constructor(canvas) {
+        this.canvas = canvas;
+        this.ctx = canvas.getContext("2d");
+        this.ctx.imageSmoothingEnabled = false;
+
+        this.width = canvas.width;
+        this.height = canvas.height;
+        this.horizonY = 290;
+        this.groundY = 450;
+
+        this.keys = { left: false, right: false };
+        this.sound = new SoundManager();
+
+        this.player = new Player(this);
+        this.hud = new HUD(this);
+        this.clouds = Array.from({ length: 8 }, () => new Cloud(this));
+
+        this.rain = [];
+        this.coinsDrops = [];
+        this.acidDrops = [];
+        this.particles = [];
+        this.texts = [];
+
+        this.elapsed = 0;
+        this.coins = 0;
+        this.lives = 9;
+        this.gameOver = false;
+        this.invulnerable = 0;
+
+        this.difficultyFactor = 0;
+        this.wind = 0;
+        this.rainAccumulator = 0;
+        this.coinAccumulator = 0;
+        this.acidAccumulator = 0;
+
+        this.shakeTime = 0;
+        this.shakePower = 0;
+
+        this.lightningAt = this.randomLightningDelay();
+        this.lightningFlash = 0;
+
+        this.bestCoins = Number(localStorage.getItem("pixelRainCat.bestCoins") || 0);
+        this.bestTime = Number(localStorage.getItem("pixelRainCat.bestTime") || 0);
+
+        this.lastTime = performance.now();
+      }
+
+      randomLightningDelay() {
+        return 15 + Math.random() * 25;
+      }
+
+      start() {
+        const onKey = (down) => (e) => {
+          if (["ArrowLeft", "ArrowRight", " ", "a", "d", "A", "D"].includes(e.key)) {
+            e.preventDefault();
+          }
+          if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") this.keys.left = down;
+          if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") this.keys.right = down;
+          if (down && e.key === " ") {
+            this.sound.ensure();
+            if (this.gameOver) this.restart();
+          }
+        };
+
+        window.addEventListener("keydown", onKey(true));
+        window.addEventListener("keyup", onKey(false));
+
+        const loop = (t) => {
+          const dt = Math.min(0.033, (t - this.lastTime) / 1000 || 0.016);
+          this.lastTime = t;
+          this.update(dt);
+          this.draw();
+          requestAnimationFrame(loop);
+        };
+        requestAnimationFrame(loop);
+      }
+
+      restart() {
+        this.sound.restart();
+        this.player = new Player(this);
+        this.rain.length = 0;
+        this.coinsDrops.length = 0;
+        this.acidDrops.length = 0;
+        this.particles.length = 0;
+        this.texts.length = 0;
+        this.elapsed = 0;
+        this.coins = 0;
+        this.lives = 9;
+        this.gameOver = false;
+        this.invulnerable = 0;
+        this.difficultyFactor = 0;
+        this.rainAccumulator = 0;
+        this.coinAccumulator = 0;
+        this.acidAccumulator = 0;
+        this.shakeTime = 0;
+        this.shakePower = 0;
+        this.lightningAt = this.randomLightningDelay();
+        this.lightningFlash = 0;
+      }
+
+      update(dt) {
+        this.wind = Math.sin(this.elapsed * 0.45) * 25 + Math.sin(this.elapsed * 0.13) * 12;
+
+        if (!this.gameOver) {
+          this.elapsed += dt;
+          this.difficultyFactor = this.elapsed / 20;
+
+          const rainRate = 170 + this.difficultyFactor * 24;
+          const coinRate = Math.max(0.55, 1.6 - this.difficultyFactor * 0.1);
+          const acidRate = 0.75 + this.difficultyFactor * 0.24;
+
+          this.rainAccumulator += rainRate * dt;
+          this.coinAccumulator += coinRate * dt;
+          this.acidAccumulator += acidRate * dt;
+
+          while (this.rainAccumulator >= 1) {
+            this.rainAccumulator -= 1;
+            const d = new RainDrop(this, false);
+            d.x = Math.random() * this.width;
+            d.y = -6 - Math.random() * 16;
+            this.rain.push(d);
+          }
+
+          while (this.coinAccumulator >= 1) {
+            this.coinAccumulator -= 1;
+            this.coinsDrops.push(new Coin(this));
+          }
+
+          while (this.acidAccumulator >= 1) {
+            this.acidAccumulator -= 1;
+            const a = new RainDrop(this, true);
+            a.x = 20 + Math.random() * (this.width - 40);
+            a.y = -20 - Math.random() * 12;
+            this.acidDrops.push(a);
+          }
+
+          this.player.update(dt);
+
+          for (const cloud of this.clouds) cloud.update(dt);
+
+          for (const d of this.rain) d.update(dt);
+          this.rain = this.rain.filter((d) => !d.dead && d.y < this.height + 20);
+
+          for (const c of this.coinsDrops) c.update(dt);
+          this.handleCoinCollisions();
+          this.coinsDrops = this.coinsDrops.filter((c) => !c.dead && c.y < this.height + 40);
+
+          for (const a of this.acidDrops) {
+            a.update(dt);
+            if (a.y >= this.groundY) {
+              a.dead = true;
+              this.spawnAcidSplash(a.x, this.groundY);
+            }
+          }
+          this.handleAcidCollisions();
+          this.acidDrops = this.acidDrops.filter((a) => !a.dead && a.y < this.height + 40);
+
+          if (this.invulnerable > 0) this.invulnerable -= dt;
+
+          this.lightningAt -= dt;
+          if (this.lightningAt <= 0) {
+            this.lightningAt = this.randomLightningDelay();
+            this.lightningFlash = 0.18;
+            this.screenShake(0.15, 5);
+          }
+          if (this.lightningFlash > 0) this.lightningFlash -= dt;
+        }
+
+        this.particles = this.particles.filter((p) => p.update(dt));
+        this.texts = this.texts.filter((t) => t.update(dt));
+
+        if (this.shakeTime > 0) this.shakeTime -= dt;
+      }
+
+      handleCoinCollisions() {
+        const p = this.player.getBounds();
+        for (const c of this.coinsDrops) {
+          if (c.dead) continue;
+          const b = c.getBounds();
+          if (this.overlap(p, b)) {
+            c.dead = true;
+            this.coins += 1;
+            this.sound.coin();
+            this.spawnCoinBurst(c.x, c.y);
+            this.texts.push(new FloatingText(c.x, c.y - 8, "+1", "#fff4a6"));
+          }
+        }
+      }
+
+      handleAcidCollisions() {
+        if (this.invulnerable > 0) return;
+        const p = this.player.getBounds();
+        for (const a of this.acidDrops) {
+          if (a.dead) continue;
+          const b = a.getBounds();
+          if (this.overlap(p, b)) {
+            a.dead = true;
+            this.lives -= 1;
+            this.invulnerable = 0.7;
+            this.player.hurtFlash();
+            this.spawnAcidSplash(a.x, a.y + 6);
+            this.sound.damage();
+            this.screenShake(0.2, 6);
+            if (this.lives <= 0) {
+              this.endGame();
+            }
+            break;
+          }
+        }
+      }
+
+      endGame() {
+        if (this.gameOver) return;
+        this.gameOver = true;
+        this.sound.gameOver();
+        this.bestCoins = Math.max(this.bestCoins, this.coins);
+        this.bestTime = Math.max(this.bestTime, this.elapsed);
+        localStorage.setItem("pixelRainCat.bestCoins", String(this.bestCoins));
+        localStorage.setItem("pixelRainCat.bestTime", String(this.bestTime));
+      }
+
+      overlap(a, b) {
+        return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+      }
+
+      screenShake(duration, power) {
+        this.shakeTime = Math.max(this.shakeTime, duration);
+        this.shakePower = Math.max(this.shakePower, power);
+      }
+
+      spawnRainSplash(x, y) {
+        for (let i = 0; i < 2; i++) {
+          const vx = (Math.random() - 0.5) * 38;
+          const vy = -45 - Math.random() * 22;
+          this.particles.push(new Particle(x, y, vx, vy, 0.25, "#8fb7ff", 2, 220));
+        }
+      }
+
+      spawnAcidSplash(x, y) {
+        for (let i = 0; i < 7; i++) {
+          const vx = (Math.random() - 0.5) * 95;
+          const vy = -40 - Math.random() * 90;
+          this.particles.push(new Particle(x, y, vx, vy, 0.45, "#79ff68", 3, 260));
+        }
+      }
+
+      spawnCoinBurst(x, y) {
+        for (let i = 0; i < 12; i++) {
+          const a = (Math.PI * 2 * i) / 12;
+          const speed = 45 + Math.random() * 85;
+          this.particles.push(
+            new Particle(x, y, Math.cos(a) * speed, Math.sin(a) * speed - 20, 0.4, i % 2 ? "#ffe082" : "#fff4bf", 2, 170)
+          );
+        }
+      }
+
+      spawnCoinMiss(x, y) {
+        for (let i = 0; i < 4; i++) {
+          this.particles.push(
+            new Particle(x, y, (Math.random() - 0.5) * 40, -20 - Math.random() * 30, 0.2, "#bb9552", 2, 180)
+          );
+        }
+      }
+
+      spawnDust(x, y) {
+        this.particles.push(new Particle(x, y, (Math.random() - 0.5) * 20, -8 - Math.random() * 10, 0.25, "#96a77f", 2, 80));
+      }
+
+      drawSky(ctx) {
+        const grad = ctx.createLinearGradient(0, 0, 0, this.height);
+        grad.addColorStop(0, "#141a31");
+        grad.addColorStop(0.45, "#262f4f");
+        grad.addColorStop(0.63, "#334667");
+        grad.addColorStop(0.64, "#4a5d66");
+        grad.addColorStop(1, "#2b4f2a");
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, this.width, this.height);
+
+        ctx.fillStyle = "rgba(255,255,255,0.04)";
+        ctx.fillRect(0, this.horizonY - 2 + Math.sin(this.elapsed * 1.2) * 2, this.width, 5);
+      }
+
+      drawGrass(ctx) {
+        ctx.fillStyle = "#2f6d2d";
+        ctx.fillRect(0, this.groundY, this.width, this.height - this.groundY);
+
+        const sway = Math.sin(this.elapsed * 2.4) * 2;
+        for (let x = 0; x < this.width; x += 8) {
+          const h = 8 + ((x / 8) % 3);
+          const offset = Math.sin(this.elapsed * 3 + x * 0.05) * 1.5 + sway;
+          ctx.fillStyle = x % 16 === 0 ? "#4f9248" : "#3f7f38";
+          ctx.fillRect(x + offset, this.groundY - h, 2, h);
+        }
+      }
+
+      draw() {
+        const ctx = this.ctx;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, this.width, this.height);
+
+        if (this.shakeTime > 0) {
+          const mag = this.shakePower * (this.shakeTime / 0.25);
+          const sx = (Math.random() - 0.5) * mag;
+          const sy = (Math.random() - 0.5) * mag;
+          ctx.setTransform(1, 0, 0, 1, sx, sy);
+        }
+
+        this.drawSky(ctx);
+
+        for (const cloud of this.clouds) cloud.draw(ctx);
+
+        for (const d of this.rain) d.draw(ctx);
+        for (const a of this.acidDrops) a.draw(ctx);
+        for (const c of this.coinsDrops) c.draw(ctx);
+
+        this.drawGrass(ctx);
+        this.player.draw(ctx);
+
+        for (const p of this.particles) p.draw(ctx);
+        for (const t of this.texts) t.draw(ctx);
+
+        if (this.lightningFlash > 0) {
+          ctx.fillStyle = `rgba(220,230,255,${this.lightningFlash * 0.6})`;
+          ctx.fillRect(0, 0, this.width, this.height);
+        }
+
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        this.hud.draw(ctx);
+
+        if (this.gameOver) {
+          this.drawGameOver(ctx);
+        }
+      }
+
+      drawGameOver(ctx) {
+        ctx.fillStyle = "rgba(4,6,12,0.78)";
+        ctx.fillRect(0, 0, this.width, this.height);
+
+        ctx.textAlign = "center";
+        ctx.fillStyle = "#ff9da5";
+        ctx.font = "bold 58px 'Courier New', monospace";
+        ctx.fillText("GAME OVER", this.width / 2, 188);
+
+        ctx.fillStyle = "#f9f9ff";
+        ctx.font = "bold 28px 'Courier New', monospace";
+        ctx.fillText(`Coins Collected: ${this.coins}`, this.width / 2, 254);
+        ctx.fillText(`Time Survived: ${this.elapsed.toFixed(1)}s`, this.width / 2, 292);
+
+        ctx.fillStyle = "#ffe28f";
+        ctx.fillText(`Highest Score: ${this.bestCoins} coins / ${this.bestTime.toFixed(1)}s`, this.width / 2, 336);
+
+        ctx.fillStyle = "#cce6ff";
+        ctx.font = "bold 24px 'Courier New', monospace";
+        const pulse = 0.6 + Math.abs(Math.sin(performance.now() * 0.004)) * 0.4;
+        ctx.globalAlpha = pulse;
+        ctx.fillText("Press SPACE to Restart", this.width / 2, 392);
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    const canvas = document.getElementById("game");
+    const game = new Game(canvas);
+    game.start();
+  </script>
+</body>
+</html>
